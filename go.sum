@@ -2,5 +2,5 @@ github.com/ebitengine/purego v0.11.1 h1:2zpWRSQNVKN4eKsKO9eM1ILDgWfYMY9GwqRmK6Xe
 github.com/ebitengine/purego v0.11.1/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
 github.com/ekesti/c0 v0.0.0-20261204145044-8bb5e5842c76 h1:yIo0Nvykq93/znE+ETs54hB3S58+oDvlLN888bdASCY=
 github.com/ekesti/c0 v0.0.0-20261204145044-8bb5e5842c76/go.mod h1:lzLO1Mt1igLJbDUwp9ZVXMvVZip/+e4DA9uyxnWry1Q=
-github.com/ekesti/scarf v0.1.1-0.20261204213024-784d0ff9cb25 h1:ZnhKOrdVMSk5Fh0+6R+F8nxw/iViJxOo+jykAU88wRs=
-github.com/ekesti/scarf v0.1.1-0.20261204213024-784d0ff9cb25/go.mod h1:7SMLNayMCY5G7XKLCEmNopk057iRuJ4O3XfHOi7/cOg=
+github.com/ekesti/scarf v0.1.1-0.20261204220058-c7617e10f74d h1:+AvGBykNo3DYhrAHszEeFSwScViJywWBJ/Y0QyvJdUg=
+github.com/ekesti/scarf v0.1.1-0.20261204220058-c7617e10f74d/go.mod h1:7SMLNayMCY5G7XKLCEmNopk057iRuJ4O3XfHOi7/cOg=

@@ -59,14 +59,17 @@ jobs:
           toolchain: nightly
           targets: ${{ matrix.target }}
 
-      - name: Build cdylib
-        run: cargo build --release --target ${{ matrix.target }} -p zerocgo-rodio
+      - name: Install rust-src for size-optimized std
+        run: rustup component add rust-src
 
-      - name: Stage library
+      - name: Build cdylib
+        run: cargo build --release -Z build-std=std,panic_unwind -Z build-std-features=optimize_for_size --target ${{ matrix.target }} -p zerocgo-rodio
+
+      - name: Stage compressed library
         shell: bash
         run: |
           mkdir -p "libs/${{ matrix.goos }}_${{ matrix.goarch }}"
-          cp "target/${{ matrix.target }}/release/${{ matrix.file }}" "libs/${{ matrix.goos }}_${{ matrix.goarch }}/${{ matrix.file }}"
+          gzip -9 -c "target/${{ matrix.target }}/release/${{ matrix.file }}" > "libs/${{ matrix.goos }}_${{ matrix.goarch }}/${{ matrix.file }}.gz"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -95,9 +98,10 @@ jobs:
 
       - name: Generate embed files and verify all 6 Go targets
         run: |
-          cargo run --release -p codegen -- --embed-dir libs
+          cargo run --release -p codegen -- --embed-dir libs --embed-gzip
           for spec in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
             CGO_ENABLED=0 GOOS="${spec%/*}" GOARCH="${spec#*/}" go build ./...
+            CGO_ENABLED=0 GOOS="${spec%/*}" GOARCH="${spec#*/}" go build -tags scarf_noembed ./...
           done
 
       - name: Tag detached release commit and create GitHub Release

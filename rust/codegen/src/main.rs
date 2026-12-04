@@ -17,6 +17,7 @@ fn main() {
                     process::exit(1);
                 }));
             }
+            "--embed-gzip" => opts.embed_gzip = true,
             other => {
                 eprintln!("unknown argument: {other}");
                 process::exit(1);

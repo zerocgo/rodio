@@ -1,0 +1,17 @@
+[package]
+name = "zerocgo-rodio"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "zerocgo_rodio"
+
+[dependencies]
+rodio = { workspace = true }
+scarf = { workspace = true }
+
+[lints]
+workspace = true

@@ -70,6 +70,72 @@ pub mod rodio {
         Decoder::new(Cursor::new(data.to_vec())).map_err(|err| RodioError::Decode(err.to_string()))
     }
 
+    #[derive(Clone, Copy)]
+    enum FastWavEncoding {
+        Pcm16,
+        Float32,
+    }
+
+    struct FastWav<'a> {
+        channels: u16,
+        sample_rate: u32,
+        encoding: FastWavEncoding,
+        pcm: &'a [u8],
+    }
+
+    fn parse_fast_wav(data: &[u8]) -> Option<FastWav<'_>> {
+        if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+            return None;
+        }
+        let mut pos = 12usize;
+        let mut fmt: Option<(u16, u32, FastWavEncoding)> = None;
+        let mut pcm: Option<&[u8]> = None;
+
+        while pos + 8 <= data.len() {
+            let id = &data[pos..pos + 4];
+            let chunk_len =
+                u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                    as usize;
+            let body_start = pos + 8;
+            let body_end = body_start.checked_add(chunk_len)?.min(data.len());
+            let body = &data[body_start..body_end];
+
+            if id == b"fmt " && body.len() >= 16 {
+                let audio_format = u16::from_le_bytes([body[0], body[1]]);
+                let channels = u16::from_le_bytes([body[2], body[3]]);
+                let sample_rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                let bits_per_sample = u16::from_le_bytes([body[14], body[15]]);
+                if channels == 0 || sample_rate == 0 {
+                    return None;
+                }
+                let encoding = match (audio_format, bits_per_sample) {
+                    (1, 16) => FastWavEncoding::Pcm16,
+                    (3, 32) => FastWavEncoding::Float32,
+                    _ => return None,
+                };
+                fmt = Some((channels, sample_rate, encoding));
+            } else if id == b"data" {
+                pcm = Some(body);
+                if fmt.is_some() {
+                    break;
+                }
+            }
+
+            // RIFF chunks are word-aligned (padded to even byte size).
+            let padded = chunk_len + (chunk_len & 1);
+            pos = body_start.checked_add(padded)?;
+        }
+
+        let (channels, sample_rate, encoding) = fmt?;
+        let pcm = pcm?;
+        Some(FastWav {
+            channels,
+            sample_rate,
+            encoding,
+            pcm,
+        })
+    }
+
     impl AudioOutput {
         #[scarf(export)]
         pub fn open_default() -> Result<Self, RodioError> {
@@ -221,6 +287,17 @@ pub mod rodio {
 
     #[scarf(export)]
     pub fn probe(data: &[u8]) -> Result<AudioInfo, RodioError> {
+        if let Some(wav) = parse_fast_wav(data) {
+            let total_samples = match wav.encoding {
+                FastWavEncoding::Pcm16 => wav.pcm.len() / 2,
+                FastWavEncoding::Float32 => wav.pcm.len() / 4,
+            };
+            return Ok(AudioInfo {
+                channels: wav.channels,
+                sample_rate: wav.sample_rate,
+                total_samples,
+            });
+        }
         let decoder = open_decoder(data)?;
         let channels = decoder.channels().get();
         let sample_rate = decoder.sample_rate().get();
@@ -240,10 +317,27 @@ pub mod rodio {
 
     #[scarf(export)]
     pub fn decode_f32_pcm(data: &[u8]) -> Result<OwnedBytes, RodioError> {
+        if let Some(wav) = parse_fast_wav(data) {
+            let bytes = match wav.encoding {
+                FastWavEncoding::Pcm16 => {
+                    let chunks = wav.pcm.as_chunks::<2>().0;
+                    let mut out = Vec::with_capacity(chunks.len() * 4);
+                    for &pair in chunks {
+                        let sample = f32::from(i16::from_le_bytes(pair)) * (1.0 / 32768.0);
+                        out.extend_from_slice(&sample.to_le_bytes());
+                    }
+                    out
+                }
+                FastWavEncoding::Float32 => {
+                    let len = wav.pcm.len() & !3;
+                    wav.pcm[..len].to_vec()
+                }
+            };
+            return Ok(OwnedBytes::from(bytes));
+        }
         let decoder = open_decoder(data)?;
-        let samples: Vec<f32> = decoder.collect();
-        let mut bytes = Vec::with_capacity(samples.len() * 4);
-        for s in samples {
+        let mut bytes = Vec::new();
+        for s in decoder {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
         Ok(OwnedBytes::from(bytes))
@@ -251,23 +345,64 @@ pub mod rodio {
 
     #[scarf(export)]
     pub fn decode_f32_into(data: &[u8], dst: &mut [Sample]) -> Result<AudioInfo, RodioError> {
+        if let Some(wav) = parse_fast_wav(data) {
+            match wav.encoding {
+                FastWavEncoding::Pcm16 => {
+                    let chunks = wav.pcm.as_chunks::<2>().0;
+                    if dst.len() < chunks.len() {
+                        return Err(RodioError::BufferTooSmall {
+                            need: chunks.len(),
+                            got: dst.len(),
+                        });
+                    }
+                    for (slot, &pair) in dst.iter_mut().zip(chunks) {
+                        slot.value = f32::from(i16::from_le_bytes(pair)) * (1.0 / 32768.0);
+                    }
+                    return Ok(AudioInfo {
+                        channels: wav.channels,
+                        sample_rate: wav.sample_rate,
+                        total_samples: chunks.len(),
+                    });
+                }
+                FastWavEncoding::Float32 => {
+                    let chunks = wav.pcm.as_chunks::<4>().0;
+                    if dst.len() < chunks.len() {
+                        return Err(RodioError::BufferTooSmall {
+                            need: chunks.len(),
+                            got: dst.len(),
+                        });
+                    }
+                    for (slot, &quad) in dst.iter_mut().zip(chunks) {
+                        slot.value = f32::from_le_bytes(quad);
+                    }
+                    return Ok(AudioInfo {
+                        channels: wav.channels,
+                        sample_rate: wav.sample_rate,
+                        total_samples: chunks.len(),
+                    });
+                }
+            }
+        }
         let decoder = open_decoder(data)?;
         let channels = decoder.channels().get();
         let sample_rate = decoder.sample_rate().get();
-        let samples: Vec<f32> = decoder.collect();
-        if dst.len() < samples.len() {
+        let mut written = 0usize;
+        for sample in decoder {
+            if let Some(slot) = dst.get_mut(written) {
+                slot.value = sample;
+            }
+            written += 1;
+        }
+        if written > dst.len() {
             return Err(RodioError::BufferTooSmall {
-                need: samples.len(),
+                need: written,
                 got: dst.len(),
             });
-        }
-        for (slot, value) in dst.iter_mut().zip(samples.iter().copied()) {
-            slot.value = value;
         }
         Ok(AudioInfo {
             channels,
             sample_rate,
-            total_samples: samples.len(),
+            total_samples: written,
         })
     }
 }

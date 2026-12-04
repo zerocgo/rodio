@@ -7,7 +7,6 @@ gen:
 # Verify generated Go bindings are up to date
 gen-check:
     cargo run --release -p codegen
-    gofumpt -w rodio_gen.go rodio_abi_test.go
     git diff --exit-code -- rodio_gen.go rodio_abi_test.go
 
 # Format Rust, Go, TOML, and Nix sources

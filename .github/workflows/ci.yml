@@ -79,9 +79,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          go install mvdan.cc/gofumpt@v0.12.0
           cargo run --release -p codegen
-          gofumpt -w rodio_gen.go rodio_abi_test.go
           git diff --exit-code -- rodio_gen.go rodio_abi_test.go
 
       - name: Build native cdylib

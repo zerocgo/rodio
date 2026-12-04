@@ -2,6 +2,7 @@ package rodio
 
 import (
 	"encoding/binary"
+	"io"
 	"math"
 )
 
@@ -26,4 +27,24 @@ func DecodePCM(data []byte) ([]float32, AudioInfo, error) {
 	}
 	info.TotalSamples = uint(n)
 	return samples, info, nil
+}
+
+// ProbeReader reads all bytes from r and returns audio stream metadata without
+// performing a full decode.
+func ProbeReader(r io.Reader) (AudioInfo, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return AudioInfo{}, err
+	}
+	return Probe(data)
+}
+
+// DecodeReader reads all bytes from r and decodes the audio stream into
+// interleaved float32 samples along with stream metadata.
+func DecodeReader(r io.Reader) ([]float32, AudioInfo, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, AudioInfo{}, err
+	}
+	return DecodePCM(data)
 }

@@ -1,10 +1,16 @@
+use std::fs::File;
+use std::future::Future;
 use std::io::Cursor;
 use std::num::NonZero;
-use std::sync::{Mutex, mpsc};
+use std::pin::Pin;
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
+use std::task::{Context, Poll, Waker};
 use std::thread;
+use std::time::Duration;
 
 use ::rodio::buffer::SamplesBuffer;
-use ::rodio::{Decoder, DeviceSinkBuilder, Player as RodioPlayer, Source};
+use ::rodio::cpal::traits::{DeviceTrait, HostTrait};
+use ::rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player as RodioPlayer, Source, cpal};
 use scarf::OwnedBytes;
 
 enum OutputCmd {
@@ -12,12 +18,58 @@ enum OutputCmd {
     Shutdown,
 }
 
+struct WaitInner {
+    done: bool,
+    cancelled: bool,
+    waker: Option<Waker>,
+}
+
+struct WaitShared {
+    inner: Mutex<WaitInner>,
+    cv: Condvar,
+}
+
+struct WaitUntilEndFuture {
+    player: Weak<RodioPlayer>,
+    started: bool,
+    shared: Arc<WaitShared>,
+}
+
+impl WaitUntilEndFuture {
+    fn new(player: Weak<RodioPlayer>) -> Self {
+        Self {
+            player,
+            started: false,
+            shared: Arc::new(WaitShared {
+                inner: Mutex::new(WaitInner {
+                    done: false,
+                    cancelled: false,
+                    waker: None,
+                }),
+                cv: Condvar::new(),
+            }),
+        }
+    }
+}
+
+impl Drop for WaitUntilEndFuture {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.cancelled = true;
+            guard.waker = None;
+        }
+        self.shared.cv.notify_one();
+    }
+}
+
 #[scarf::bridge]
 #[allow(clippy::needless_pass_by_value)]
 pub mod rodio {
     use super::{
-        Cursor, Decoder, DeviceSinkBuilder, Mutex, NonZero, OutputCmd, OwnedBytes, RodioPlayer,
-        SamplesBuffer, Source, mpsc, thread,
+        Arc, Context, Cursor, Decoder, DeviceSinkBuilder, DeviceTrait, Duration, File, Future,
+        HostTrait, MixerDeviceSink, Mutex, NonZero, OutputCmd, OwnedBytes, Pin, Poll, RodioPlayer,
+        SamplesBuffer, Source, WaitUntilEndFuture, Weak, cpal, mpsc, thread,
     };
 
     #[scarf(pod)]
@@ -40,8 +92,65 @@ pub mod rodio {
         Device(String),
         Decode(String),
         InvalidFormat(String),
+        Seek(String),
+        Io(String),
         Closed,
         BufferTooSmall { need: usize, got: usize },
+    }
+
+    impl Future for WaitUntilEndFuture {
+        type Output = Result<(), RodioError>;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            match self.player.upgrade() {
+                Some(player) if !player.empty() => {}
+                _ => return Poll::Ready(Ok(())),
+            }
+
+            {
+                let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.done {
+                    return Poll::Ready(Ok(()));
+                }
+                guard.waker = Some(cx.waker().clone());
+            }
+
+            if !self.started {
+                self.started = true;
+                let player = Weak::clone(&self.player);
+                let shared = Arc::clone(&self.shared);
+                if let Err(err) = thread::Builder::new()
+                    .name("zerocgo-rodio-waiter".to_string())
+                    .spawn(move || {
+                        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        while !guard.cancelled {
+                            let finished = match player.upgrade() {
+                                Some(p) => p.empty(),
+                                None => true,
+                            };
+                            if finished {
+                                guard.done = true;
+                                let waker = guard.waker.take();
+                                drop(guard);
+                                if let Some(w) = waker {
+                                    w.wake();
+                                }
+                                return;
+                            }
+                            let (next_guard, _) = shared
+                                .cv
+                                .wait_timeout(guard, Duration::from_millis(10))
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard = next_guard;
+                        }
+                    })
+                {
+                    return Poll::Ready(Err(RodioError::Device(err.to_string())));
+                }
+            }
+
+            Poll::Pending
+        }
     }
 
     #[scarf(object)]
@@ -63,11 +172,23 @@ pub mod rodio {
 
     #[scarf(object)]
     pub struct Player {
-        inner: RodioPlayer,
+        inner: Arc<RodioPlayer>,
+    }
+
+    fn device_name(device: &::rodio::Device) -> Option<String> {
+        device
+            .description()
+            .ok()
+            .map(|desc| desc.name().to_string())
     }
 
     fn open_decoder(data: &[u8]) -> Result<Decoder<Cursor<Vec<u8>>>, RodioError> {
-        Decoder::new(Cursor::new(data.to_vec())).map_err(|err| RodioError::Decode(err.to_string()))
+        let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        Decoder::builder()
+            .with_data(Cursor::new(data.to_vec()))
+            .with_byte_len(len)
+            .build()
+            .map_err(|err| RodioError::Decode(err.to_string()))
     }
 
     #[derive(Clone, Copy)]
@@ -122,7 +243,7 @@ pub mod rodio {
             }
 
             // RIFF chunks are word-aligned (padded to even byte size).
-            let padded = chunk_len + (chunk_len & 1);
+            let padded = chunk_len.checked_add(chunk_len & 1)?;
             pos = body_start.checked_add(padded)?;
         }
 
@@ -137,21 +258,23 @@ pub mod rodio {
     }
 
     impl AudioOutput {
-        #[scarf(export)]
-        pub fn open_default() -> Result<Self, RodioError> {
+        fn spawn_with<F>(opener: F) -> Result<Self, RodioError>
+        where
+            F: FnOnce() -> Result<MixerDeviceSink, String> + Send + 'static,
+        {
             let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
             let (cmd_tx, cmd_rx) = mpsc::channel::<OutputCmd>();
 
             let handle = thread::Builder::new()
                 .name("zerocgo-rodio-output".to_string())
                 .spawn(move || {
-                    let mut sink = match DeviceSinkBuilder::open_default_sink() {
+                    let mut sink = match opener() {
                         Ok(sink) => {
                             let _ = init_tx.send(Ok(()));
                             sink
                         }
                         Err(err) => {
-                            let _ = init_tx.send(Err(err.to_string()));
+                            let _ = init_tx.send(Err(err));
                             return;
                         }
                     };
@@ -186,6 +309,29 @@ pub mod rodio {
         }
 
         #[scarf(export)]
+        pub fn open_default() -> Result<Self, RodioError> {
+            Self::spawn_with(|| {
+                DeviceSinkBuilder::open_default_sink().map_err(|err| err.to_string())
+            })
+        }
+
+        #[scarf(export)]
+        pub fn open_device(name: &str) -> Result<Self, RodioError> {
+            let target = name.to_string();
+            Self::spawn_with(move || {
+                let host = cpal::default_host();
+                let devices = host.output_devices().map_err(|err| err.to_string())?;
+                let device = devices
+                    .into_iter()
+                    .find(|dev| device_name(dev).as_deref() == Some(target.as_str()))
+                    .ok_or_else(|| format!("output device not found: {target}"))?;
+                DeviceSinkBuilder::from_device(device)
+                    .and_then(|builder| builder.open_sink_or_fallback())
+                    .map_err(|err| err.to_string())
+            })
+        }
+
+        #[scarf(export)]
         pub fn new_player(&self) -> Result<Player, RodioError> {
             let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
             let Some(tx) = guard.as_ref() else {
@@ -195,7 +341,9 @@ pub mod rodio {
             tx.send(OutputCmd::NewPlayer(reply_tx))
                 .map_err(|_| RodioError::Closed)?;
             let inner = reply_rx.recv().map_err(|_| RodioError::Closed)?;
-            Ok(Player { inner })
+            Ok(Player {
+                inner: Arc::new(inner),
+            })
         }
     }
 
@@ -203,6 +351,30 @@ pub mod rodio {
         #[scarf(export)]
         pub fn append_bytes(&self, data: &[u8]) -> Result<(), RodioError> {
             let decoder = open_decoder(data)?;
+            self.inner.append(decoder);
+            Ok(())
+        }
+
+        #[scarf(export)]
+        pub fn append_bytes_looped(&self, data: &[u8]) -> Result<(), RodioError> {
+            let decoder = open_decoder(data)?;
+            self.inner.append(decoder.repeat_infinite());
+            Ok(())
+        }
+
+        #[scarf(export)]
+        pub fn append_bytes_fade_in(&self, data: &[u8], fade_in_ms: u64) -> Result<(), RodioError> {
+            let decoder = open_decoder(data)?;
+            self.inner
+                .append(decoder.fade_in(Duration::from_millis(fade_in_ms)));
+            Ok(())
+        }
+
+        #[scarf(export)]
+        pub fn append_file(&self, path: &str) -> Result<(), RodioError> {
+            let file = File::open(path).map_err(|err| RodioError::Io(err.to_string()))?;
+            let decoder =
+                Decoder::try_from(file).map_err(|err| RodioError::Decode(err.to_string()))?;
             self.inner.append(decoder);
             Ok(())
         }
@@ -270,6 +442,18 @@ pub mod rodio {
         }
 
         #[scarf(export)]
+        pub fn position_ms(&self) -> u64 {
+            u64::try_from(self.inner.get_pos().as_millis()).unwrap_or(u64::MAX)
+        }
+
+        #[scarf(export)]
+        pub fn try_seek_ms(&self, ms: u64) -> Result<(), RodioError> {
+            self.inner
+                .try_seek(Duration::from_millis(ms))
+                .map_err(|err| RodioError::Seek(err.to_string()))
+        }
+
+        #[scarf(export)]
         pub fn is_paused(&self) -> bool {
             self.inner.is_paused()
         }
@@ -283,6 +467,29 @@ pub mod rodio {
         pub fn len(&self) -> usize {
             self.inner.len()
         }
+
+        #[scarf(export)]
+        pub async fn wait_until_end_async(&self) -> Result<(), RodioError> {
+            if self.inner.empty() {
+                return Ok(());
+            }
+            WaitUntilEndFuture::new(Arc::downgrade(&self.inner)).await
+        }
+    }
+
+    #[scarf(export)]
+    pub fn list_output_devices() -> Result<Vec<String>, RodioError> {
+        let host = cpal::default_host();
+        let devices = host
+            .output_devices()
+            .map_err(|err| RodioError::Device(err.to_string()))?;
+        let mut names = Vec::new();
+        for device in devices {
+            if let Some(name) = device_name(&device) {
+                names.push(name);
+            }
+        }
+        Ok(names)
     }
 
     #[scarf(export)]
@@ -409,7 +616,9 @@ pub mod rodio {
 
 #[cfg(test)]
 mod tests {
-    use super::rodio::*;
+    use super::rodio::{
+        RodioError, Sample, decode_f32_into, decode_f32_pcm, list_output_devices, probe,
+    };
 
     fn test_wav(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
         let data_len = (samples.len() * 2) as u32;
@@ -434,12 +643,34 @@ mod tests {
         out
     }
 
+    fn test_pcm8_wav(sample_rate: u32, samples: &[u8]) -> Vec<u8> {
+        let data_len = samples.len() as u32;
+        let riff_len = 36 + data_len;
+        let mut out = Vec::with_capacity((44 + data_len) as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_len.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes()); // byte rate
+        out.extend_from_slice(&1u16.to_le_bytes()); // block align
+        out.extend_from_slice(&8u16.to_le_bytes()); // bits per sample
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(samples);
+        out
+    }
+
     #[test]
     fn probes_and_decodes_wav() {
         let wav = test_wav(44_100, &[0, 16_384, -16_384, 32_767]);
         let info = probe(&wav).unwrap();
         assert_eq!(info.channels, 1);
         assert_eq!(info.sample_rate, 44_100);
+        assert_eq!(info.total_samples, 4);
 
         let mut dst = vec![Sample { value: 0.0 }; 4];
         let decoded = decode_f32_into(&wav, &mut dst).unwrap();
@@ -448,5 +679,35 @@ mod tests {
         assert!((dst[1].value - 0.5).abs() < 1e-3);
         assert!((dst[2].value + 0.5).abs() < 1e-3);
         assert!(dst[3].value > 0.99);
+
+        let pcm = decode_f32_pcm(&wav).unwrap();
+        assert_eq!(pcm.as_slice().len(), 16);
+    }
+
+    #[test]
+    fn decoder_fallback_streams_non_pcm16_wav() {
+        let wav = test_pcm8_wav(22_050, &[128, 192, 64, 255]);
+        let info = probe(&wav).unwrap();
+        assert_eq!(info.channels, 1);
+        assert_eq!(info.sample_rate, 22_050);
+
+        let err = decode_f32_into(&wav, &mut [Sample { value: 0.0 }; 2]).unwrap_err();
+        assert_eq!(err, RodioError::BufferTooSmall { need: 4, got: 2 });
+
+        let mut dst = vec![Sample { value: 0.0 }; 4];
+        let decoded = decode_f32_into(&wav, &mut dst).unwrap();
+        assert_eq!(decoded.total_samples, 4);
+        assert!(dst[0].value.abs() < 1e-2);
+        assert!(dst[1].value > 0.4);
+        assert!(dst[2].value < -0.4);
+    }
+
+    #[test]
+    fn list_output_devices_returns_ok_or_device_error() {
+        match list_output_devices() {
+            Ok(_devices) => {}
+            Err(RodioError::Device(_)) => {}
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
     }
 }

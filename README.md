@@ -14,7 +14,11 @@ go get github.com/zerocgo/rodio
 ```
 
 ```go
-out, err := rodio.AudioOutputOpenDefault()
+// Enumerate output devices or open the default output device.
+devices, _ := rodio.ListOutputDevices()
+fmt.Println("output devices:", devices)
+
+out, err := rodio.AudioOutputOpenDefault() // or rodio.AudioOutputOpenDevice(devices[0])
 if err != nil {
 	log.Fatal(err)
 }
@@ -27,12 +31,27 @@ if err != nil {
 defer player.Close()
 
 player.SetVolume(0.8)
-if err := player.AppendBytes(mp3Bytes); err != nil {
+if err := player.AppendFile("track.flac"); err != nil { // streams from disk via BufReader
+	log.Fatal(err)
+}
+if err := player.AppendBytesFadeIn(mp3Bytes, 250); err != nil {
+	log.Fatal(err)
+}
+_ = player.TrySeekMs(5_000)
+
+// Cancellable async wait for playback completion.
+if err := player.WaitUntilEndAsync(ctx); err != nil {
 	log.Fatal(err)
 }
 ```
 
-For headless decoding without opening an audio device, call `rodio.Probe`, `rodio.DecodePCM`, or `rodio.DecodeF32Into`.
+#### Headless Decoding
+
+Decode audio without opening an OS audio device:
+
+- `rodio.Probe(data)` / `rodio.ProbeReader(r)` — inspect channels, sample rate, and total sample count.
+- `rodio.DecodePCM(data)` / `rodio.DecodeReader(r)` — decode any supported format to interleaved `[]float32`.
+- `rodio.DecodeF32Into(data, dst)` — zero-copy decode directly into a caller-owned `[]rodio.Sample` buffer (with a zero-allocation fast path for uncompressed PCM16 / Float32 WAV and streaming fallback for MP3/FLAC/OGG/AAC).
 
 #### Benchmarks
 

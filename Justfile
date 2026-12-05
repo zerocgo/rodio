@@ -39,3 +39,8 @@ test: test-go
 
 # Run full repository verification
 check: lint test
+
+# Run Go benchmarks against the release shared library
+bench:
+    cargo build --release -p zerocgo-rodio
+    SCARF_TEST_LIB="$(realpath target/release/libzerocgo_rodio.so)" CGO_ENABLED=0 go test -run='^$' -bench=. -benchmem ./...

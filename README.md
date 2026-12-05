@@ -55,14 +55,12 @@ Decode audio without opening an OS audio device:
 
 #### Benchmarks
 
-Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27.3 `CGO_ENABLED=0`, 5s stereo 44.1 kHz audio, release `cdylib` with `lto = "thin"`):
+Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27.3 `CGO_ENABLED=0`, 5s stereo 44.1 kHz PCM16 WAV, release `cdylib` with `lto = "fat"`, reproducible via `just bench`):
 
-| Workload (`DecodeF32Into`) | `zerocgo/rodio` | Pure Go | Speedup vs Go |
+| Workload | `zerocgo/rodio` | Go stdlib (`encoding/binary`) | Speedup vs stdlib |
 | --- | ---: | ---: | ---: |
-| MP3 decode (192 kbps) | `3.92 ms` (`0 allocs`) | `47.37 ms` (`go-mp3`, `11.1 MB`) | **12.1×** |
-| WAV decode (PCM16) | `40.5 µs` (`0 B`) | `384.0 µs` (`encoding/binary`) | **9.5×** |
-| FLAC decode | `3.33 ms` (`0 allocs`) | `13.77 ms` (`mewkiz/flac`, `1.82 MB`) | **4.1×** |
-| OGG/Vorbis decode | `4.01 ms` (`0 allocs`) | `8.52 ms` (`oggvorbis`, `684 KB`) | **2.1×** |
+| WAV 5s stereo (`DecodeF32Into`) | `49.8 µs` (`17.7 GB/s`, `0 B`) | `596 µs` (`1.48 GB/s`) | **12.0x** |
+| WAV header `Probe` | `120 ns` (`0 B`) | - | - |
 
 ### License
 

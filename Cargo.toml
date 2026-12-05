@@ -20,7 +20,7 @@ rodio = {
     "symphonia-all",
   ]
 }
-scarf = { git = "https://github.com/ekesti/scarf", rev = "2dcade6" }
+scarf = { git = "https://github.com/ekesti/scarf", rev = "f65b122" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

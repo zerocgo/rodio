@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	scarf "github.com/ekesti/scarf/runtime"
+	"github.com/ekesti/scarf"
 	"github.com/zerocgo/rodio"
 )
 

@@ -49,9 +49,9 @@ if err := player.WaitUntilEndAsync(ctx); err != nil {
 
 Decode audio without opening an OS audio device:
 
-- `rodio.Probe(data)` / `rodio.ProbeReader(r)` — inspect channels, sample rate, and total sample count.
-- `rodio.DecodePCM(data)` / `rodio.DecodeReader(r)` — decode any supported format to interleaved `[]float32`.
-- `rodio.DecodeF32Into(data, dst)` — zero-copy decode directly into a caller-owned `[]rodio.Sample` buffer (with a zero-allocation fast path for uncompressed PCM16 / Float32 WAV and streaming fallback for MP3/FLAC/OGG/AAC).
+- `rodio.Probe(data)` / `rodio.ProbeReader(r)`: inspect channels, sample rate, and total sample count.
+- `rodio.DecodePCM(data)` / `rodio.DecodeReader(r)`: decode any supported format to interleaved `[]float32`.
+- `rodio.DecodeF32Into(data, dst)`: zero-copy decode directly into a caller-owned `[]rodio.Sample` buffer (with a zero-allocation fast path for uncompressed PCM16 / Float32 WAV and streaming fallback for MP3/FLAC/OGG/AAC).
 
 #### Benchmarks
 

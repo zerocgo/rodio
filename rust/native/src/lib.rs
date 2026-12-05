@@ -1,40 +1,57 @@
+#[cfg(feature = "playback")]
 use std::fs::File;
+#[cfg(feature = "playback")]
 use std::future::Future;
 use std::io::Cursor;
+#[cfg(feature = "playback")]
 use std::num::NonZero;
+#[cfg(feature = "playback")]
 use std::pin::Pin;
+#[cfg(feature = "playback")]
 use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
+#[cfg(feature = "playback")]
 use std::task::{Context, Poll, Waker};
+#[cfg(feature = "playback")]
 use std::thread;
+#[cfg(feature = "playback")]
 use std::time::Duration;
 
+#[cfg(feature = "playback")]
 use ::rodio::buffer::SamplesBuffer;
+#[cfg(feature = "playback")]
 use ::rodio::cpal::traits::{DeviceTrait, HostTrait};
-use ::rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player as RodioPlayer, Source, cpal};
+use ::rodio::{Decoder, Source};
+#[cfg(feature = "playback")]
+use ::rodio::{DeviceSinkBuilder, MixerDeviceSink, Player as RodioPlayer, cpal};
 use scarf::OwnedBytes;
 
+#[cfg(feature = "playback")]
 enum OutputCmd {
     NewPlayer(mpsc::Sender<RodioPlayer>),
     Shutdown,
 }
 
+#[cfg(feature = "playback")]
 struct WaitInner {
     done: bool,
     cancelled: bool,
     waker: Option<Waker>,
 }
 
+#[cfg(feature = "playback")]
 struct WaitShared {
     inner: Mutex<WaitInner>,
     cv: Condvar,
 }
 
+#[cfg(feature = "playback")]
 struct WaitUntilEndFuture {
     player: Weak<RodioPlayer>,
     started: bool,
     shared: Arc<WaitShared>,
 }
 
+#[cfg(feature = "playback")]
 impl WaitUntilEndFuture {
     fn new(player: Weak<RodioPlayer>) -> Self {
         Self {
@@ -52,6 +69,7 @@ impl WaitUntilEndFuture {
     }
 }
 
+#[cfg(feature = "playback")]
 impl Drop for WaitUntilEndFuture {
     fn drop(&mut self) {
         {
@@ -66,11 +84,13 @@ impl Drop for WaitUntilEndFuture {
 #[scarf::bridge]
 #[allow(clippy::needless_pass_by_value)]
 pub mod rodio {
+    #[cfg(feature = "playback")]
     use super::{
-        Arc, Context, Cursor, Decoder, DeviceSinkBuilder, DeviceTrait, Duration, File, Future,
-        HostTrait, MixerDeviceSink, Mutex, NonZero, OutputCmd, OwnedBytes, Pin, Poll, RodioPlayer,
-        SamplesBuffer, Source, WaitUntilEndFuture, Weak, cpal, mpsc, thread,
+        Arc, Context, DeviceSinkBuilder, DeviceTrait, Duration, File, Future, HostTrait,
+        MixerDeviceSink, Mutex, NonZero, OutputCmd, Pin, Poll, RodioPlayer, SamplesBuffer,
+        WaitUntilEndFuture, Weak, cpal, mpsc, thread,
     };
+    use super::{Cursor, Decoder, OwnedBytes, Source};
 
     #[scarf(pod)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +118,7 @@ pub mod rodio {
         BufferTooSmall { need: usize, got: usize },
     }
 
+    #[cfg(feature = "playback")]
     impl Future for WaitUntilEndFuture {
         type Output = Result<(), RodioError>;
 
@@ -155,10 +176,13 @@ pub mod rodio {
 
     #[scarf(object)]
     pub struct AudioOutput {
+        #[cfg(feature = "playback")]
         tx: Mutex<Option<mpsc::Sender<OutputCmd>>>,
+        #[cfg(feature = "playback")]
         thread: Mutex<Option<thread::JoinHandle<()>>>,
     }
 
+    #[cfg(feature = "playback")]
     impl Drop for AudioOutput {
         fn drop(&mut self) {
             if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -172,14 +196,21 @@ pub mod rodio {
 
     #[scarf(object)]
     pub struct Player {
+        #[cfg(feature = "playback")]
         inner: Arc<RodioPlayer>,
     }
 
+    #[cfg(feature = "playback")]
     fn device_name(device: &::rodio::Device) -> Option<String> {
         device
             .description()
             .ok()
             .map(|desc| desc.name().to_string())
+    }
+
+    #[cfg(not(feature = "playback"))]
+    fn playback_disabled() -> RodioError {
+        RodioError::Device("zerocgo-rodio built without `playback` feature".to_string())
     }
 
     fn open_decoder(data: &[u8]) -> Result<Decoder<Cursor<Vec<u8>>>, RodioError> {
@@ -258,6 +289,7 @@ pub mod rodio {
     }
 
     impl AudioOutput {
+        #[cfg(feature = "playback")]
         fn spawn_with<F>(opener: F) -> Result<Self, RodioError>
         where
             F: FnOnce() -> Result<MixerDeviceSink, String> + Send + 'static,
@@ -310,73 +342,127 @@ pub mod rodio {
 
         #[scarf(export)]
         pub fn open_default() -> Result<Self, RodioError> {
-            Self::spawn_with(|| {
-                DeviceSinkBuilder::open_default_sink().map_err(|err| err.to_string())
-            })
+            #[cfg(feature = "playback")]
+            {
+                Self::spawn_with(|| {
+                    DeviceSinkBuilder::open_default_sink().map_err(|err| err.to_string())
+                })
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                Err(playback_disabled())
+            }
         }
 
         #[scarf(export)]
         pub fn open_device(name: &str) -> Result<Self, RodioError> {
-            let target = name.to_string();
-            Self::spawn_with(move || {
-                let host = cpal::default_host();
-                let devices = host.output_devices().map_err(|err| err.to_string())?;
-                let device = devices
-                    .into_iter()
-                    .find(|dev| device_name(dev).as_deref() == Some(target.as_str()))
-                    .ok_or_else(|| format!("output device not found: {target}"))?;
-                DeviceSinkBuilder::from_device(device)
-                    .and_then(|builder| builder.open_sink_or_fallback())
-                    .map_err(|err| err.to_string())
-            })
+            #[cfg(feature = "playback")]
+            {
+                let target = name.to_string();
+                Self::spawn_with(move || {
+                    let host = cpal::default_host();
+                    let devices = host.output_devices().map_err(|err| err.to_string())?;
+                    let device = devices
+                        .into_iter()
+                        .find(|dev| device_name(dev).as_deref() == Some(target.as_str()))
+                        .ok_or_else(|| format!("output device not found: {target}"))?;
+                    DeviceSinkBuilder::from_device(device)
+                        .and_then(|builder| builder.open_sink_or_fallback())
+                        .map_err(|err| err.to_string())
+                })
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                let _ = name;
+                Err(playback_disabled())
+            }
         }
 
         #[scarf(export)]
         pub fn new_player(&self) -> Result<Player, RodioError> {
-            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(tx) = guard.as_ref() else {
-                return Err(RodioError::Closed);
-            };
-            let (reply_tx, reply_rx) = mpsc::channel();
-            tx.send(OutputCmd::NewPlayer(reply_tx))
-                .map_err(|_| RodioError::Closed)?;
-            let inner = reply_rx.recv().map_err(|_| RodioError::Closed)?;
-            Ok(Player {
-                inner: Arc::new(inner),
-            })
+            #[cfg(feature = "playback")]
+            {
+                let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(tx) = guard.as_ref() else {
+                    return Err(RodioError::Closed);
+                };
+                let (reply_tx, reply_rx) = mpsc::channel();
+                tx.send(OutputCmd::NewPlayer(reply_tx))
+                    .map_err(|_| RodioError::Closed)?;
+                let inner = reply_rx.recv().map_err(|_| RodioError::Closed)?;
+                Ok(Player {
+                    inner: Arc::new(inner),
+                })
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                Err(playback_disabled())
+            }
         }
     }
 
     impl Player {
         #[scarf(export)]
         pub fn append_bytes(&self, data: &[u8]) -> Result<(), RodioError> {
-            let decoder = open_decoder(data)?;
-            self.inner.append(decoder);
-            Ok(())
+            #[cfg(feature = "playback")]
+            {
+                let decoder = open_decoder(data)?;
+                self.inner.append(decoder);
+                Ok(())
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                let _ = data;
+                Err(playback_disabled())
+            }
         }
 
         #[scarf(export)]
         pub fn append_bytes_looped(&self, data: &[u8]) -> Result<(), RodioError> {
-            let decoder = open_decoder(data)?;
-            self.inner.append(decoder.repeat_infinite());
-            Ok(())
+            #[cfg(feature = "playback")]
+            {
+                let decoder = open_decoder(data)?;
+                self.inner.append(decoder.repeat_infinite());
+                Ok(())
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                let _ = data;
+                Err(playback_disabled())
+            }
         }
 
         #[scarf(export)]
         pub fn append_bytes_fade_in(&self, data: &[u8], fade_in_ms: u64) -> Result<(), RodioError> {
-            let decoder = open_decoder(data)?;
-            self.inner
-                .append(decoder.fade_in(Duration::from_millis(fade_in_ms)));
-            Ok(())
+            #[cfg(feature = "playback")]
+            {
+                let decoder = open_decoder(data)?;
+                self.inner
+                    .append(decoder.fade_in(Duration::from_millis(fade_in_ms)));
+                Ok(())
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                let _ = (data, fade_in_ms);
+                Err(playback_disabled())
+            }
         }
 
         #[scarf(export)]
         pub fn append_file(&self, path: &str) -> Result<(), RodioError> {
-            let file = File::open(path).map_err(|err| RodioError::Io(err.to_string()))?;
-            let decoder =
-                Decoder::try_from(file).map_err(|err| RodioError::Decode(err.to_string()))?;
-            self.inner.append(decoder);
-            Ok(())
+            #[cfg(feature = "playback")]
+            {
+                let file = File::open(path).map_err(|err| RodioError::Io(err.to_string()))?;
+                let decoder =
+                    Decoder::try_from(file).map_err(|err| RodioError::Decode(err.to_string()))?;
+                self.inner.append(decoder);
+                Ok(())
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                let _ = path;
+                Err(playback_disabled())
+            }
         }
 
         #[scarf(export)]
@@ -386,110 +472,192 @@ pub mod rodio {
             sample_rate: u32,
             samples: &[Sample],
         ) -> Result<(), RodioError> {
-            let Some(ch) = NonZero::new(channels) else {
-                return Err(RodioError::InvalidFormat(
-                    "channels must be non-zero".to_string(),
-                ));
-            };
-            let Some(rate) = NonZero::new(sample_rate) else {
-                return Err(RodioError::InvalidFormat(
-                    "sample_rate must be non-zero".to_string(),
-                ));
-            };
-            let raw: Vec<f32> = samples.iter().map(|s| s.value).collect();
-            self.inner.append(SamplesBuffer::new(ch, rate, raw));
-            Ok(())
+            #[cfg(feature = "playback")]
+            {
+                let Some(ch) = NonZero::new(channels) else {
+                    return Err(RodioError::InvalidFormat(
+                        "channels must be non-zero".to_string(),
+                    ));
+                };
+                let Some(rate) = NonZero::new(sample_rate) else {
+                    return Err(RodioError::InvalidFormat(
+                        "sample_rate must be non-zero".to_string(),
+                    ));
+                };
+                let raw: Vec<f32> = samples.iter().map(|s| s.value).collect();
+                self.inner.append(SamplesBuffer::new(ch, rate, raw));
+                Ok(())
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                let _ = (channels, sample_rate, samples);
+                Err(playback_disabled())
+            }
         }
 
         #[scarf(export)]
         pub fn play(&self) {
+            #[cfg(feature = "playback")]
             self.inner.play();
         }
 
         #[scarf(export)]
         pub fn pause(&self) {
+            #[cfg(feature = "playback")]
             self.inner.pause();
         }
 
         #[scarf(export)]
         pub fn stop(&self) {
+            #[cfg(feature = "playback")]
             self.inner.stop();
         }
 
         #[scarf(export)]
         pub fn clear(&self) {
+            #[cfg(feature = "playback")]
             self.inner.clear();
         }
 
         #[scarf(export)]
         pub fn set_volume(&self, volume: f32) {
+            #[cfg(feature = "playback")]
             self.inner.set_volume(volume);
+            #[cfg(not(feature = "playback"))]
+            let _ = volume;
         }
 
         #[scarf(export)]
         pub fn volume(&self) -> f32 {
-            self.inner.volume()
+            #[cfg(feature = "playback")]
+            {
+                self.inner.volume()
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                0.0
+            }
         }
 
         #[scarf(export)]
         pub fn set_speed(&self, speed: f32) {
+            #[cfg(feature = "playback")]
             self.inner.set_speed(speed);
+            #[cfg(not(feature = "playback"))]
+            let _ = speed;
         }
 
         #[scarf(export)]
         pub fn speed(&self) -> f32 {
-            self.inner.speed()
+            #[cfg(feature = "playback")]
+            {
+                self.inner.speed()
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                0.0
+            }
         }
 
         #[scarf(export)]
         pub fn position_ms(&self) -> u64 {
-            u64::try_from(self.inner.get_pos().as_millis()).unwrap_or(u64::MAX)
+            #[cfg(feature = "playback")]
+            {
+                u64::try_from(self.inner.get_pos().as_millis()).unwrap_or(u64::MAX)
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                0
+            }
         }
 
         #[scarf(export)]
         pub fn try_seek_ms(&self, ms: u64) -> Result<(), RodioError> {
-            self.inner
-                .try_seek(Duration::from_millis(ms))
-                .map_err(|err| RodioError::Seek(err.to_string()))
+            #[cfg(feature = "playback")]
+            {
+                self.inner
+                    .try_seek(Duration::from_millis(ms))
+                    .map_err(|err| RodioError::Seek(err.to_string()))
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                let _ = ms;
+                Err(playback_disabled())
+            }
         }
 
         #[scarf(export)]
         pub fn is_paused(&self) -> bool {
-            self.inner.is_paused()
+            #[cfg(feature = "playback")]
+            {
+                self.inner.is_paused()
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                true
+            }
         }
 
         #[scarf(export)]
         pub fn is_empty(&self) -> bool {
-            self.inner.empty()
+            #[cfg(feature = "playback")]
+            {
+                self.inner.empty()
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                true
+            }
         }
 
         #[scarf(export)]
         pub fn len(&self) -> usize {
-            self.inner.len()
+            #[cfg(feature = "playback")]
+            {
+                self.inner.len()
+            }
+            #[cfg(not(feature = "playback"))]
+            {
+                0
+            }
         }
 
         #[scarf(export)]
         pub async fn wait_until_end_async(&self) -> Result<(), RodioError> {
-            if self.inner.empty() {
-                return Ok(());
+            #[cfg(feature = "playback")]
+            {
+                if self.inner.empty() {
+                    return Ok(());
+                }
+                WaitUntilEndFuture::new(Arc::downgrade(&self.inner)).await
             }
-            WaitUntilEndFuture::new(Arc::downgrade(&self.inner)).await
+            #[cfg(not(feature = "playback"))]
+            {
+                Err(playback_disabled())
+            }
         }
     }
 
     #[scarf(export)]
     pub fn list_output_devices() -> Result<Vec<String>, RodioError> {
-        let host = cpal::default_host();
-        let devices = host
-            .output_devices()
-            .map_err(|err| RodioError::Device(err.to_string()))?;
-        let mut names = Vec::new();
-        for device in devices {
-            if let Some(name) = device_name(&device) {
-                names.push(name);
+        #[cfg(feature = "playback")]
+        {
+            let host = cpal::default_host();
+            let devices = host
+                .output_devices()
+                .map_err(|err| RodioError::Device(err.to_string()))?;
+            let mut names = Vec::new();
+            for device in devices {
+                if let Some(name) = device_name(&device) {
+                    names.push(name);
+                }
             }
+            Ok(names)
         }
-        Ok(names)
+        #[cfg(not(feature = "playback"))]
+        {
+            Err(playback_disabled())
+        }
     }
 
     #[scarf(export)]

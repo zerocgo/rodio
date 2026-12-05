@@ -12,14 +12,7 @@ repository = "https://github.com/zerocgo/rodio"
 license = "MIT"
 
 [workspace.dependencies]
-rodio = {
-  version = "0.23",
-  default-features = false,
-  features = [
-    "playback",
-    "symphonia-all",
-  ]
-}
+rodio = { version = "0.23", default-features = false }
 scarf = { git = "https://github.com/ekesti/scarf", rev = "f65b122" }
 
 [workspace.lints.clippy]

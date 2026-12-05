@@ -13,5 +13,17 @@ name = "zerocgo_rodio"
 rodio = { workspace = true }
 scarf = { workspace = true }
 
+[features]
+default = ["flac", "mp3", "playback", "vorbis", "wav"]
+aac = ["rodio/symphonia-aac"]
+all-formats = ["rodio/symphonia-all"]
+flac = ["rodio/flac"]
+full = ["all-formats", "playback"]
+mp3 = ["rodio/mp3"]
+mp4 = ["rodio/symphonia-aac", "rodio/symphonia-isomp4"]
+playback = ["rodio/playback"]
+vorbis = ["rodio/vorbis"]
+wav = ["rodio/wav"]
+
 [lints]
 workspace = true
